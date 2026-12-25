@@ -1,0 +1,55 @@
+# Vérifie depuis l'extérieur que le site public et l'espace client répondent.
+# Un échec envoie un mail GitHub. Aucun secret, aucune donnée client.
+name: Disponibilité Infiny
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      essai:
+        description: Simuler une panne pour vérifier l'alerte
+        type: boolean
+        default: false
+permissions:
+  actions: write
+concurrency: disponibilite
+jobs:
+  verifier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Le site et l'espace client répondent
+        id: controle
+        env:
+          ESSAI: ${{ inputs.essai }}
+        run: |
+          controle() {
+            curl -sf -m 20 https://infiny.ch/ | grep -q "<title>Infiny" || { echo "infiny.ch ne répond pas"; return 1; }
+            curl -sf -m 20 -o /dev/null https://client.infiny.ch/ || { echo "L'espace client ne répond pas"; return 1; }
+            # Sans session, le service des demandes doit refuser l'accès : ce refus prouve qu'il tourne.
+            code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'origin: https://client.infiny.ch' -d '{}' https://client.infiny.ch/api/suivi/compte || true)
+            [ "$code" = 401 ] || { echo "Le service des demandes répond $code"; return 1; }
+          }
+          if [ "$ESSAI" = true ]; then echo "Essai : panne simulée"; echo "panne=oui" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Quatre essais en trois minutes : une mise en ligne ou une coupure brève n'alerte pas.
+          for essai in 1 2 3 4; do
+            if controle; then echo "Tout répond."; exit 0; fi
+            [ "$essai" = 4 ] || sleep 60
+          done
+          echo "panne=oui" >> "$GITHUB_OUTPUT"
+      - name: Garder la vérification active
+        # GitHub suspend les tâches planifiées d'un dépôt public resté 60 jours sans changement.
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/disponibilite.yml/enable" || echo "::warning::Réactivation impossible"
+      - name: Alerter
+        if: steps.controle.outputs.panne == 'oui'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Une alerte au début de la panne, puis un rappel environ toutes les deux heures.
+          recents=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/disponibilite.yml/runs?status=completed&event=$GITHUB_EVENT_NAME&per_page=7" --jq '[.workflow_runs[]|select(.conclusion=="failure")]|length')
+          if [ "$recents" != 0 ]; then echo "::warning::Panne toujours en cours, alerte déjà envoyée"; exit 0; fi
+          echo "::error::Infiny ne répond plus depuis l'extérieur"
+          exit 1
